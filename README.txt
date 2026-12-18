@@ -1,3 +1,265 @@
+
+
+AI Mode
+All
+Short videos
+Forums
+Videos
+Shopping
+Images
+News
+Web
+Books
+Maps
+Flights
+Finance
+Here is a concrete, copy-pasteable adpBetty All-in-One Studio implementation blueprint covering your 4-stage One-Way-In / No-Way-Out diode pipeline, KRL / SSHSIG cryptographic verification, PII Hygiene Guard, and WORM Vault (network_mode: none) deployment.
+1. Repository & Multi-Repo Topology
+Organize the studio into isolated, read-only downstream policy and ingestion repositories so raw collectors never share credentials or network namespaces with the sealed vault.
+2. Sealed Enclave Deployment (enclave/docker-compose.yml)
+This configuration isolates Stage 3 (diode_verify) and Stage 4 (worm_vault) with network_mode: none, read-only root filesystems, and append-only volume mounts so no process inside the enclave can initiate outbound connections.
+yaml
+version: "3.9"
+
+services:
+  diode-verifier:
+    image: python:3.12-slim
+    container_name: adpbetty-diode-verify
+    network_mode: "none"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ../src:/app/src:ro
+      - ../policy-packs:/app/policy-packs:ro
+      - ../enclave/allowed_signers:/app/enclave/allowed_signers:ro
+      - diode_spool:/spool/inbound:ro
+      - verified_spool:/spool/verified:rw
+    command: ["python3", "/app/src/stage3_krl_verifier.py"]
+
+  worm-vault:
+    image: python:3.12-slim
+    container_name: adpbetty-worm-vault
+    network_mode: "none"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ../src:/app/src:ro
+      - verified_spool:/spool/verified:ro
+      - ../vault_data:/vault_data:rw
+    command: ["python3", "/app/src/stage4_worm_vault.py"]
+
+volumes:
+  diode_spool:
+  verified_spool:
+Use code with caution.
+3. Diode Gate & Vault Implementation (src/)
+Stage 2 & 3: PII Hygiene Gate + KRL / SSHSIG Verifier (src/stage3_krl_verifier.py)
+Blocks any payload containing raw credentials, SSNs, or revoked SSH keys before promoting confidence from diode_ingest to diode_verify.
+python
+#!/usr/bin/env python3
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+PII_PATTERNS = [
+    re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),                     # SSN
+    re.compile(r"(?i)(ghp_|github_pat_|AKIA|Bearer\s+)[A-Za-z0-9_\-]{16,}"),  # Secrets/Tokens
+    re.compile(r"(?i)\"beneficiary_raw\"\s*:"),                # Raw beneficiary record
+]
+
+ALLOWED_SIGNERS = Path("/app/enclave/allowed_signers")
+KRL_FILE = Path("/app/policy-packs/krl/revoked_keys.krl")
+
+
+def contains_sensitive_data(raw_text: str) -> bool:
+    return any(pattern.search(raw_text) for pattern in PII_PATTERNS)
+
+
+def verify_sshsig(payload_path: Path, sig_path: Path, namespace: str = "adpbetty-diode") -> bool:
+    if not payload_path.exists() or not sig_path.exists():
+        return False
+
+    # 1. Verify signature against allowed_signers
+    cmd = [
+        "ssh-keygen", "-Y", "verify",
+        "-f", str(ALLOWED_SIGNERS),
+        "-I", "diode-ingest-node",
+        "-n", namespace,
+        "-s", str(sig_path),
+    ]
+    with payload_path.open("rb") as f:
+        res = subprocess.run(cmd, stdin=f, capture_output=True)
+    if res.returncode != 0:
+        return False
+
+    # 2. Check key against Key Revocation List (KRL) if present
+    if KRL_FILE.exists():
+        krl_check = subprocess.run(
+            ["ssh-keygen", "-Q", "-f", str(KRL_FILE), str(ALLOWED_SIGNERS)],
+            capture_output=True,
+        )
+        if krl_check.returncode != 0:
+            return False
+
+    return True
+
+
+def process_envelope(envelope_path: Path, sig_path: Path, out_dir: Path) -> None:
+    raw = envelope_path.read_text(encoding="utf-8")
+    if contains_sensitive_data(raw):
+        raise ValueError(f"HYGIENE_GUARD_REJECT: Sensitive string detected in {envelope_path.name}")
+
+    if not verify_sshsig(envelope_path, sig_path):
+        raise PermissionError(f"CRYPTO_GATE_REJECT: Invalid SSHSIG or revoked KRL key for {envelope_path.name}")
+
+    envelope = json.loads(raw)
+    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+
+    envelope["confidence"] = "verified_hash"
+    envelope["enclave"] = "adpbetty-diode"
+    envelope["payload_sha256"] = f"sha256:{digest}"
+
+    out_file = out_dir / f"{envelope['event_id']}.verified.json"
+    out_file.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
+Use code with caution.
+Stage 4: Append-Only WORM Vault & Hash Sealer (src/stage4_worm_vault.py)
+Appends verified envelopes into LEDGER.jsonl with hash-chaining (parent_sha256) and updates SHA256SUMS.txt for read-only map and timeline consumers.
+python
+#!/usr/bin/env python3
+import hashlib
+import json
+from pathlib import Path
+
+VAULT_DIR = Path("/vault_data")
+LEDGER_FILE = VAULT_DIR / "LEDGER.jsonl"
+SUMS_FILE = VAULT_DIR / "SHA256SUMS.txt"
+
+
+def get_last_chain_hash() -> str:
+    if not LEDGER_FILE.exists() or LEDGER_FILE.stat().st_size == 0:
+        return "sha256:" + ("0" * 64)
+    last_line = LEDGER_FILE.read_text(encoding="utf-8").strip().splitlines()[-1]
+    return "sha256:" + hashlib.sha256(last_line.encode("utf-8")).hexdigest()
+
+
+def seal_to_ledger(verified_file: Path) -> None:
+    record = json.loads(verified_file.read_text(encoding="utf-8"))
+    record["parent_sha256"] = get_last_chain_hash()
+    record["confidence"] = "verified_hash"
+
+    serialized = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    with LEDGER_FILE.open("a", encoding="utf-8") as f:
+        f.write(serialized + "\n")
+
+    ledger_digest = hashlib.sha256(LEDGER_FILE.read_bytes()).hexdigest()
+    SUMS_FILE.write_text(f"{ledger_digest}  LEDGER.jsonl\n", encoding="utf-8")
+Use code with caution.
+4. CI Preflight & Hygiene Guard (.github/workflows/diode-preflight.yml)
+Runs automatically on push/PR to catch leaked credentials, SSNs, or unsigned artifacts before they reach the diode boundary.
+yaml
+name: adpBetty Diode Preflight & Hygiene Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  hygiene-and-integrity:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Hygiene Guard (Secrets & PII Regex Check)
+        run: |
+          if grep -rnE '([0-9]{3}-[0-9]{2}-[0-9]{4}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})' src/ policy-packs/ enclave/; then
+            echo "::error::Sensitive credential or SSN pattern detected. Rotate exposed strings immediately."
+            exit 1
+          fi
+
+      - name: Verify Vault Checksums (If Present)
+        run: |
+          if [ -f vault_data/SHA256SUMS.txt ]; then
+            (cd vault_data && sha256sum -c SHA256SUMS.txt)
+          fi
+Use code with caution.
+5. Exported JSON Spec (adpbetty-studio.spec.json)
+json
+{
+  "studio": "AB adpBetty All-in-One Studio",
+  "architecture": "One-Way-In / No-Way-Out",
+  "zero_trust": true,
+  "license": "FOSS-FL",
+  "accessibility": {
+    "standard": "COGA/WCAG 2.2",
+    "plain_language_mode": false,
+    "readable_spacing": false
+  },
+  "enclave_controls": {
+    "network_mode": "none",
+    "ledger_artifact": "LEDGER.jsonl",
+    "checksum_manifest": "SHA256SUMS.txt",
+    "hygiene_guard": "Block SSNs, credentials, and raw beneficiary records from GitHub and telemetry"
+  },
+  "pipeline_stages": [
+    {
+      "stage": 1,
+      "name": "Regional Collectors (US/EU/APAC)",
+      "confidence": "unverified_sensor",
+      "direction": "NO-REV"
+    },
+    {
+      "stage": 2,
+      "name": "PII Scrub & Schema Gate",
+      "confidence": "diode_ingest",
+      "direction": "NO-REV"
+    },
+    {
+      "stage": 3,
+      "name": "KRL + SSHSIG Verifier",
+      "confidence": "diode_verify",
+      "direction": "NO-REV"
+    },
+    {
+      "stage": 4,
+      "name": "WORM Vault & Replay Bus",
+      "confidence": "verified_hash",
+      "direction": "NO-REV"
+    }
+  ],
+  "envelope_sample": {
+    "event_id": "evt_20261218_001",
+    "source_tier": "ci_preflight",
+    "confidence": "verified_hash",
+    "enclave": "adpbetty-diode",
+    "parent_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "payload_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}
+Use code with caution.
+If you'd like to expand a specific module next, let me know which one to generate:
+Section 4 reconciliation rules ($350B / $53.3M threshold & schema checks)
+COGA / WCAG 2.2 toggleable UI template (Plain-Language Mode & Readable Spacing controls) for the read-only map/timeline viewer
+OpenSSH KRL generation script (ssh-keygen -k) and multi-repo policy pack bundle
+
+
+
+
+
+
+Ask anything
+
+
+
+AI Mode response is readyAsk about 
 chmod u+w SHA256SUMS.txt
 sha256sum docs/CLARK_FAMILY_TRIBUTE.md docs/ALLOCATIONS_SUMMARY.csv >> SHA256SUMS.txt
 make seal && make verify
@@ -25843,11 +26105,4 @@ for idx, line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(
         shutil.copy2(source_log, workers_dir / f"uvicorn_{worker_id}.log")
         copied_workers.add(worker_key)
 
-print(f"Copied failure Uvicorn logs to: {artifact_dir}")
-PY
-fi
-
-exit "${PYTEST_EXIT_CODE}"
-
-Why This Works Cleanly
- * Handles pytest-xdist collisions: San
+print(f"Copied fa
