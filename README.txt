@@ -1,3 +1,74 @@
+# A. Mirror & bundle a source repo (verify before importing)
+git clone --mirror "https://github.com/re1Lucky365/<REPO_SLUG>.git" "mirrors/<REPO_SLUG>.git"
+git -C "mirrors/<REPO_SLUG>.git" bundle create "../bundles/<REPO_SLUG>.bundle" --all
+git bundle verify "bundles/<REPO_SLUG>.bundle"
+sha256sum "bundles/<REPO_SLUG>.bundle" > "bundles/<REPO_SLUG>.bundle.sha256"
+chmod a-w "bundles/<REPO_SLUG>.bundle" "bundles/<REPO_SLUG>.bundle.sha256"
+
+# B. Clone target vault & bring in a bundle on an isolated import branch
+git clone "https://github.com/adpbetty/adpbetty-one-way-vault.git" adpbetty-one-way-vault
+cd adpbetty-one-way-vault
+git checkout -b "import/<REPO_SLUG>"
+git fetch "../bundles/<REPO_SLUG>.bundle" "refs/heads/*:refs/remotes/import/<REPO_SLUG>/*"
+
+# C. Merge into a feature/review branch (never force-push over signed history)
+git checkout main
+git merge --no-ff --no-commit "import/<REPO_SLUG>/main"
+# Review diffs, strip any secrets/tokens/raw PII, confirm LEDGER.jsonl is untouched
+git status
+git commit -S -m "chore: import <REPO_SLUG> snapshot into staging branch"
+
+# D. Offline integrity check
+sha256sum -c ../bundles/<REPO_SLUG>.bundle.sha256
+./scripts/verify_renamed_repo.sh ../bundles ./LEDGER.sha256
+# 1. Validate staged JSONL/CSV rows against Draft 2020-12 schemas and sync docs manifest
+make validate-staging-rows
+make verify-docs-sync
+
+# 2. Run the full offline test and verification suite
+make verify-all
+
+# 3. Seal the staging directory read-only and generate a verified Git bundle + SHA-256 manifest
+./scripts/seal_law_hub_bundle.sh
+make lock-staging
+{
+  "schema_version": "2020-12",
+  "principal": "Robert Edward Evans",
+  "handles": ["re1Lucky365", "adpsnake7-beep", "adpbetty"],
+  "window": {
+    "start_date": "1981-10-09",
+    "end_date": "2026-12-22",
+    "elapsed_note": "45 years, 2 months, 13 days"
+  },
+  "historical_addresses": [
+    "1800 North 100 West, Washington, Indiana 47501",
+    "614 North Meridian Street, Washington, Indiana 47501"
+  ],
+  "vaults": {
+    "primary_vault": "adpbetty-one-way-vault",
+    "law_reference_hub": "sovereign-global-law-hub",
+    "ledger_policy": "append-only (LEDGER.jsonl untouched)",
+    "annual_index": "NOTES_INDEX.jsonl (2019-2027)",
+    "forward_schedule": "2027 quarterly 90-day identity_ledger.db checks"
+  },
+  "source_favorites": [
+    "re1Lucky365/evansrobert517-gmail.com",
+    "re1Lucky365/All-of-my-data-history-and-devices-super-clone-and-remove-all-of-my-information-from-the-internet-",
+    "re1Lucky365/Find-lost-or-stolen-information-",
+    "re1Lucky365/Personal-information-find-lost-or-stolen-automatically-re..."
+  ],
+  "status": "baseline_manifest_ready_for_local_sha256_seal"
+}
+# 1. Seal the 1981-10-09 -> 2026-12-22 manifest and compute SHA-256
+chmod 0440 manifests/timeline_1981-10-09_to_2026-12-22.json
+sha256sum manifests/timeline_1981-10-09_to_2026-12-22.json > manifests/timeline_1981-10-09_to_2026-12-22.json.sha256
+chmod 0440 manifests/timeline_1981-10-09_to_2026-12-22.json.sha256
+
+# 2. Verify ledger immutability and offline test suites
+sha256sum -c LEDGER.sha256
+pytest -q tests/test_quarantine_bundle_export.py tests/test_adpbetty.py
+./scripts/verify_renamed_repo.sh ./bundles ./LEDGER.sha256
+
 git clone --mirror https://github.com/<owner>/<repo>.git repo.git
 cd repo.git
 git bundle create ../repo-full.bundle --all
@@ -25997,254 +26068,4 @@ exit "${PYTEST_EXIT_CODE}"
 Edge Cases to Watch Out For
  * KEEP_RUNS=0: Setting KEEP_RUNS=0 prunes all saved failure runs after execution; if you want unlimited retention, check for a sentinel value like KEEP_RUNS=all before pruning.
  * Disk usage from large worker logs: If a failing run generates huge logs, consider pruning older runs before copying the new run if disk space is tight, or compress older logs with zstd (zstd --rm) before retention pruning.
-To copy Uvicorn logs from failed tests into a dedicated artifact directory in a local CI script, have pytest emit a structured failure manifest (for example, a JSONL file written during pytest_runtest_makereport containing the failing node ID, phase, worker ID, log path, and log slice) while test_server writes logs into a run-scoped log directory, and then have your CI script read that manifest on exit/failure to copy matching logs into your artifacts directory.
-1. Record Failure Log Slices in conftest.py
-Write each worker's Uvicorn log to a known run directory (passed via an env var like CI_RUN_LOG_DIR, falling back to tmp_path_factory) and append a JSON line to a failure manifest (CI_FAILURE_MANIFEST) whenever a test fails:
-# conftest.py
-from collections.abc import Generator
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import threading
-import time
-from urllib.request import urlopen
-
-import pytest
-
-
-@pytest.fixture(scope="session")
-def test_server(
-    worker_id: str,
-    worker_port: int,
-    migrated_sqlite_db: dict[str, str],
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[dict[str, object], None, None]:
-    run_log_root = Path(os.environ.get("CI_RUN_LOG_DIR", tmp_path_factory.getbasetemp()))
-    worker_log_dir = run_log_root / f"worker_{worker_id}"
-    worker_log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = worker_log_dir / f"uvicorn_{worker_id}.log"
-
-    env = {
-        **dict(os.environ),
-        "DATABASE_URL": migrated_sqlite_db["db_url"],
-        "APP_HOST": "127.0.0.1",
-        "APP_PORT": str(worker_port),
-        "PYTHONUNBUFFERED": "1",
-    }
-
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(worker_port),
-            "--log-level",
-            "info",
-        ],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    def _pump_output() -> None:
-        assert proc.stdout is not None
-        with log_path.open("a", encoding="utf-8", buffering=1) as log_file:
-            for line in proc.stdout:
-                log_file.write(line)
-
-    reader_thread = threading.Thread(target=_pump_output, name="uvicorn-log-pump", daemon=True)
-    reader_thread.start()
-
-    base_url = f"http://127.0.0.1:{worker_port}"
-    try:
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            try:
-                with urlopen(f"{base_url}/health", timeout=1.0) as resp:
-                    if 200 <= resp.status < 500:
-                        break
-            except Exception:
-                time.sleep(0.1)
-
-        yield {
-            "base_url": base_url,
-            "port": worker_port,
-            "log_path": log_path,
-            "proc": proc,
-        }
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        reader_thread.join(timeout=2)
-
-
-@pytest.hookimpl(tryfirst=True, hookwrapper=True)
-def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
-    outcome = yield
-    report = outcome.get_result()
-
-    if call.when == "setup" and report.passed:
-        server = item.funcargs.get("test_server") if hasattr(item, "funcargs") else None
-        if isinstance(server, dict) and isinstance(server.get("log_path"), Path):
-            log_path: Path = server["log_path"]
-            item._uvicorn_log_offset = log_path.stat().st_size if log_path.exists() else 0
-
-    if report.failed:
-        manifest_raw = os.environ.get("CI_FAILURE_MANIFEST")
-        server = item.funcargs.get("test_server") if hasattr(item, "funcargs") else None
-        if manifest_raw and isinstance(server, dict) and isinstance(server.get("log_path"), Path):
-            log_path = server["log_path"]
-            offset = getattr(item, "_uvicorn_log_offset", 0)
-            delta_logs = ""
-            if log_path.exists():
-                with log_path.open("r", encoding="utf-8", errors="replace") as f:
-                    f.seek(offset)
-                    delta_logs = f.read()
-
-            entry = {
-                "nodeid": item.nodeid,
-                "when": call.when,
-                "worker_id": item.funcargs.get("worker_id", "master") if hasattr(item, "funcargs") else "master",
-                "source_log": str(log_path),
-                "delta_logs": delta_logs,
-            }
-            manifest_path = Path(manifest_raw)
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            with manifest_path.open("a", encoding="utf-8") as mf:
-                mf.write(json.dumps(entry) + "\n")
-
-2. Copy Failed Test Logs Into an Artifact Directory in Your CI Script
-In your local CI script (such as tools/ci_local.sh), set CI_RUN_LOG_DIR and CI_FAILURE_MANIFEST, run pytest without set -e aborting before artifact collection, and then copy both per-test failure slices and full worker logs into your artifacts directory when failures occur:
-#!/usr/bin/env bash
-set -uo pipefail
-
-ARTIFACT_DIR="${ARTIFACT_DIR:-artifacts/failure-logs}"
-RUN_TMP_DIR="$(mktemp -d -t morphogen-ci.XXXXXX)"
-export CI_RUN_LOG_DIR="${RUN_TMP_DIR}/uvicorn-logs"
-export CI_FAILURE_MANIFEST="${RUN_TMP_DIR}/failures.jsonl"
-
-cleanup() {
-  rm -rf "${RUN_TMP_DIR}"
-}
-trap cleanup EXIT
-
-mkdir -p "${CI_RUN_LOG_DIR}"
-
-set +e
-pytest "${@}"
-PYTEST_EXIT_CODE=$?
-set -e
-
-if [[ -s "${CI_FAILURE_MANIFEST}" ]]; then
-  mkdir -p "${ARTIFACT_DIR}/per-test" "${ARTIFACT_DIR}/workers"
-
-  python3 - "${CI_FAILURE_MANIFEST}" "${ARTIFACT_DIR}" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import shutil
-import sys
-
-manifest_path = Path(sys.argv[1])
-artifact_dir = Path(sys.argv[2])
-per_test_dir = artifact_dir / "per-test"
-workers_dir = artifact_dir / "workers"
-
-copied_workers: set[str] = set()
-
-for idx, line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), start=1):
-    if not line.strip():
-        continue
-    record = json.loads(line)
-    nodeid = record.get("nodeid", f"test_{idx}")
-    when = record.get("when", "call")
-    worker_id = record.get("worker_id", "master")
-    source_log = Path(record["source_log"])
-    delta_logs = record.get("delta_logs", "")
-
-    slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in nodeid)[:80]
-    digest = hashlib.sha256(f"{nodeid}:{when}:{idx}".encode()).hexdigest()[:8]
-    slice_file = per_test_dir / f"{slug}_{when}_{worker_id}_{digest}.log"
-    slice_file.write_text(delta_logs, encoding="utf-8")
-
-    worker_key = f"{worker_id}:{source_log}"
-    if source_log.exists() and worker_key not in copied_workers:
-        shutil.copy2(source_log, workers_dir / f"uvicorn_{worker_id}.log")
-        copied_workers.add(worker_key)
-
-print(f"Copied failure Uvicorn logs to: {artifact_dir}")
-PY
-fi
-
-exit "${PYTEST_EXIT_CODE}"
-
-Why This Works Cleanly
- * Handles pytest-xdist collisions: Sanitizing nodeid plus a short hash avoids filename collisions across workers and parameterized test cases.
- * Preserves both views: per-test/ gives you the exact log slice emitted during each failing test, while workers/ keeps the full worker log if a failure needs surrounding context.
- * Clean artifact directory: ARTIFACT_DIR is only populated when failures actually occur, while scratch run directories (RUN_TMP_DIR) are cleaned up on exit.
-To redact tokens or Authorization headers before writing Uvicorn logs to disk or CI artifacts, sanitize log lines inside _pump_output() (and optionally inside your application's logging formatter or Uvicorn log filter) before they hit log_path or CI_FAILURE_MANIFEST.
-Redacting in the log stream before disk writes ensures raw secrets never land in temporary worker logs, console output, or CI artifact directories.
-1. Redact Log Lines in _pump_output() Before Writing to Disk
-Apply a compiled redaction helper to every line in _pump_output() before writing to log_file or streaming live output:
-# conftest.py
-import re
-
-_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # HTTP Authorization / Proxy-Authorization headers (Bearer, Basic, Token, etc.)
-    (
-        re.compile(
-            r"(?i)\b(authorization|proxy-authorization)\s*[:=]\s*['\"]?"
-            r"(?:bearer|basic|token|digest)?\s*[A-Za-z0-9._~+/=-]+['\"]?"
-        ),
-        r"\1: [REDACTED]",
-    ),
-    # Query string or JSON/key-value secrets: token=, api_key=, access_token=, secret=, password=
-    (
-        re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|token)\s*"
-            r"([:=]|%3D)\s*['\"]?[A-Za-z0-9._~+/=-]{6,}['\"]?"
-        ),
-        r"\1\2[REDACTED]",
-    ),
-    # Standalone Bearer or JWT-like tokens in log lines
-    (
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+\b"),
-        "Bearer [REDACTED]",
-    ),
-    (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-        "[REDACTED_JWT]",
-    ),
-)
-
-
-def redact_log_line(line: str) -> str:
-    """Redact credentials, tokens, and auth headers from a log line."""
-    sanitized = line
-    for pattern, replacement in _REDACTION_PATTERNS:
-        sanitized = pattern.sub(replacement, sanitized)
-    return sanitized
-
-Then call redact_log_line(line) inside _pump_output() right before writing to log_file or console_out:
-def _pump_output() -> None:
-    assert proc.stdout is not None
-    with log_path.open("a", encoding="utf-8", buffering=1) as log_file:
-        for line in proc.stdout:
-            safe_line = redact_log_line(line)
-            log_file.write(safe_line)
-
-2. Also Scrub Inside the App / Log Manifest Before CI Artifact Export
-Defense in depth helps when logs are collected for CI artifacts:
- * Application-level scrubbing: Avoid logging raw request.headers or query strings in FastAPI/Uvicorn middleware or exception handlers. If you log request me
+To copy Uvicorn logs from failed tests into a dedicated artifact directory in a local CI script, h
